@@ -1,86 +1,64 @@
 ---
 name: dispatch-system
-description: Install or repair the portable, date-organized dispatch-state job tracker in a project. Use when the owner wants honest machine-tracked job state in ANOTHER project (or to re-scaffold/upgrade this one) — the folder-is-the-registry model with yaml state blocks, date-bucketed job folders (YYYY-MM), generated views, a warn-only git pre-commit trigger, and the audit/set/next/organize commands. Copies the tool, scaffolds the folder, migrates + organizes existing jobs, wires the git hook, and verifies with the tool's selftest. Idempotent.
+description: Install, upgrade or repair the portable dispatch job tracker in a project, in one command. Use when the owner wants honest machine-tracked job state in ANOTHER project (or to upgrade/re-scaffold an existing one) — folder-is-the-registry with yaml state blocks, date-bucketed folders, validated state transitions, a single `pnpm dispatch:<command>` launcher (next with filters, find, read, where, claim, set, new, audit, verify), generated views, warn-only git hook and Claude Stop hook. Run `node install.mjs <target>`; it is idempotent and self-verifying.
 ---
 
-# Scaffold the dispatch-state system into a project
+# Install the dispatch system (one command)
 
-You are installing a **portable, date-organized job-state tracker**. It replaces the common mess:
-job state hand-maintained in prose that rots, and (if a dispatch folder already exists) a flat dump
-of hundreds of `*.md` files in one unnavigable directory. You make state machine-tracked and the
-folder date-organized, with zero ongoing friction, then hand back a one-line summary.
+```
+node <this-skill-dir>/install.mjs <target-project-dir>        # default target: current directory
+```
+Flags: `--bucket year|month|week|day` (default month) · `--stage-views` (hook may `git add` the markdown
+view; default stages nothing) · `--no-hook` · `--no-claude` (skip `.claude/settings.json`) ·
+`--refresh-docs` (overwrite project-owned docs with the latest templates) · `--dry-run`.
 
-## The model (what you're installing)
-- **The folder IS the registry.** Each job is `<dispatch>/<YYYY-MM>/<JOB_ID>.md` with a ` ```yaml `
-  block at its top = that job's state (`status`, canonical `created_at`, `depends_on`, `evidence`,
-  `results_ref`, optional `category`/`priority`/`cadence`).
-- **Date-bucketed.** Jobs live in `YYYY-MM/` folders keyed off their canonical `created_at`
-  (granularity configurable via `DISPATCH_BUCKET=year|month|day`, default `month`). Discovery is
-  recursive, so every command works across buckets and a job is still addressed by bare `JOB_ID`.
-- **Two generated views** (never hand-edited): `_DISPATCH_STATE.md` (eyeball) + `_dispatch.parquet`
-  (query).
-- **Trigger = git pre-commit** (backend-agnostic): renders the views + warns on gaps, never blocks.
-- **The agent's only recurring action**: keep `status:` correct via `set`, and `new` to create.
+Do not hand-copy files. The installer is the contract; it is safe to re-run at any time (= upgrade).
 
-## Steps (in order; each is idempotent)
+## What it does (so you can explain and verify it)
+1. **Skill-owned, overwritten each run** — `scripts/dispatch/dispatch_state.py` (engine) and
+   `scripts/dispatch.mjs` (launcher: one lock for mutating commands, Python discovery, transition
+   validation, `doctor`).
+2. **Project-owned, created only if absent** — `scripts/dispatch/validate_queue.py` (transition + graph
+   rules: extend it with project policy), `.ai/dispatch/CLAUDE.md` (protocol), `.ai/dispatch/.dispatch_not_a_job`,
+   `.claude/skills/dispatch/SKILL.md` (usage skill), an `AGENTS.md`/`CLAUDE.md` pointer section.
+   Tests: any `scripts/dispatch/test_*.py` is run by `selftest`.
+3. **Command surface** — merges `dispatch:*` scripts into `package.json` (keeps customised ones, replaces
+   legacy direct-python wrappers). Prefix is `pnpm dispatch:` when the project uses/has pnpm (adds
+   `packageManager` if needed), else `node scripts/dispatch.mjs `; fix-hints print that prefix.
+4. **Python env** — reuses any interpreter that already imports pyyaml/pandas/pyarrow (`DISPATCH_PYTHON`,
+   `.venv`, PATH); otherwise `uv sync` against `pyproject.toml` (created if absent) or venv + pip.
+   If that fails the installer finishes everything else and exits 2 with the exact command to run.
+5. **Existing jobs** — bare `*.md` job files get state blocks (`migrate`) and are bucketed by `created_at`
+   (`organize`). Migration infers status from prose and is noisy: the installer exits 2 and tells you to
+   spot-check; fix wrong rows with `set`, never by editing yaml.
+6. **Hooks** — warn-only git pre-commit block (never blocks, stages nothing by default) and a Claude
+   `Stop` hook running `stop-hook` (fail-open). `.gitignore` gets the parquet, `.local/`, `.venv/`.
+7. **Verification** — renders views, runs `selftest`, `doctor`, `audit`.
 
-1. **Locate the bundle.** This skill ships beside: `tool/dispatch_state.py`, `templates/CLAUDE.md`
-   (the per-job protocol doc), `templates/.dispatch_not_a_job` (sidecar example),
-   `usage-skill/SKILL.md` (the `dispatch` usage skill). Confirm they exist.
+Exit codes: **0** installed and verified · **1** a step failed (read the message) · **2** installed but
+needs owner action (printed under `OWNER ACTION NEEDED`).
 
-2. **Confirm the target + Python deps.** Decide the tool path (default
-   `scripts/dispatch/dispatch_state.py`) and the dispatch dir (default `.ai/dispatch`). The tool
-   needs Python with `pyyaml`, `pandas`, `pyarrow`. If any is missing, note it for the owner — the
-   tool will not run without them.
+## Report back
+State: command prefix, jobs tracked, buckets created, status counts, remaining audit gaps, anything under
+`OWNER ACTION NEEDED`. Do not claim done if `doctor` fails or the audit still shows `unknown`/`BAD_STATUS`.
 
-3. **Copy the tool.** Copy `tool/dispatch_state.py` → `<target>/scripts/dispatch/dispatch_state.py`.
-   The tool resolves `.ai/dispatch/` relative to its own location (`parents[2]`); to relocate, set
-   `DISPATCH_DIR`. No path edits inside the tool.
+## Daily use (what agents get)
+`<prefix>next [--category C --priority P --owner O --text T --limit N]` · `find TEXT [--status S ...]` ·
+`read JOB [--section NAME]` · `where JOB` · `claim JOB OWNER` · `set JOB FIELD VALUE` · `new JOB_ID` ·
+`audit` · `verify` · `organize` · `render` · `selftest` · `doctor` · `setup` · `help`.
+Details live in the installed `.ai/dispatch/CLAUDE.md` and `.claude/skills/dispatch/SKILL.md`.
 
-4. **Create the dispatch dir if absent.** If `<target>/.ai/dispatch/` doesn't exist, create it (and
-   ask the owner whether there are existing job briefs to import). Copy `templates/CLAUDE.md` →
-   `<target>/.ai/dispatch/CLAUDE.md` (the auto-loaded protocol doc).
+## Policy knobs (environment)
+`DISPATCH_DEAD_SATISFIES=1` (a `dead` prerequisite satisfies a gate; default only `done` does) ·
+`DISPATCH_BUCKET` · `DISPATCH_DIR` · `DISPATCH_PYTHON` · `DISPATCH_CMD`.
 
-5. **Migrate existing jobs (if any).** Run `python scripts/dispatch/dispatch_state.py --migrate`.
-   This injects a yaml block into every bare `*.md`, seeding `created_at` ONCE from each file's
-   first git-commit date and inferring `status` from the file's own markers. It prints every guess.
+## Non-negotiables (carry into the target)
+- `created_at` is canonical: seeded once, never re-derived; it picks the bucket.
+- Never hand-regex a yaml block or edit a generated view; use `set`. Hooks are warn-only.
+- A job's verdict prose lives in its own `## Verdict`; `done` needs existing `evidence:` files, a verdict,
+  `results_ref`, and no unchecked acceptance boxes (enforced in `validate_queue.py`).
+- Code must not build `DISPATCH_DIR / f"{id}.md"`: use `where` or `dispatch_state.find_job(id)`.
 
-6. **Spot-check + reconcile.** The inference is noisy — READ the migration output. For any row
-   flagged `unknown`/`⚠`/obviously wrong, fix it via the tool (never hand-regex the block):
-   `python scripts/dispatch/dispatch_state.py --set <JOB_ID> status <done|active|ready|blocked|dead>`.
-
-7. **Organize into date-buckets.** Run `python scripts/dispatch/dispatch_state.py --organize`. This
-   git-mv's every flat job file into its `created_at` `YYYY-MM/` bucket. Idempotent — safe to re-run.
-   (If the owner prefers coarser/finer grouping, set `DISPATCH_BUCKET=year|day` first.)
-
-8. **Project-specific non-jobs.** If the dispatch tree has `.md` files that aren't jobs (handoff
-   addenda, specs, a README), add their filenames to `.ai/dispatch/.dispatch_not_a_job` (one per
-   line) — see `templates/.dispatch_not_a_job`.
-
-9. **Wire the git hook.** Run `python scripts/dispatch/dispatch_state.py --install-git-hook`. It
-   appends a warn-only block to `.git/hooks/pre-commit` (idempotent; preserves an existing hook).
-
-10. **Wire the commands + command-label.** If the target is a Node project, add `package.json`
-    scripts: `dispatch:audit`, `dispatch:next`, `dispatch:set`, `dispatch:new`, `dispatch:organize`,
-    `dispatch:render`, `dispatch:selftest` (each = `<python> scripts/dispatch/dispatch_state.py
-    --<cmd>`). So the audit's fix-hints print the wrapper, set `DISPATCH_CMD` (e.g.
-    `DISPATCH_CMD="pnpm dispatch:"`) in the environment the tool runs under. If not Node, tell the
-    owner the raw `python scripts/dispatch/dispatch_state.py --<cmd>` invocations.
-
-11. **Copy the usage skill.** Copy `usage-skill/SKILL.md` → `<target>/.claude/skills/dispatch/SKILL.md`
-    so agents in the target can work the queue correctly.
-
-12. **Add a pointer** in the target's root `CLAUDE.md`/`AGENTS.md` session-end section: state state is
-    machine-tracked, the agent keeps `status:` correct via the dispatch tool, and the board
-    (`audit`) is truth.
-
-13. **Verify + report.** Run `python scripts/dispatch/dispatch_state.py --selftest` (must PASS) then
-    `--audit`. Report: N jobs tracked, the date-buckets created, active/ready/blocked/done/dead
-    counts, and any remaining gaps. Do NOT claim done if `--audit` still shows `unknown`/`BAD_STATUS`.
-
-## Non-negotiables (carry these into the target)
-- `created_at` is CANONICAL — seeded once, never re-derived. It also picks the date-bucket, so a
-  job never hops buckets once filed.
-- NEVER hand-regex a yaml block or hand-edit a generated view — use `set`.
-- The git hook is WARN-ONLY — it must never block a commit.
-- A job's verdict prose lives in its own `## Verdict` section, not a shared log.
+## Verifying the skill itself
+`node tests/e2e.mjs` — installs into throwaway repos (fresh and legacy-flat) and drives the whole workflow,
+including rejected transitions and idempotent re-install.

@@ -11,9 +11,10 @@ it sits in.
 
 ## Commands (the whole workflow)
 
-Replace `<cmd>` with your project's invocation. By default that's
-`python scripts/dispatch/dispatch_state.py --`; if you wired a wrapper (pnpm/npm/make), set
-`DISPATCH_CMD` to it so the fix-hints print your wrapper.
+Run every command from the repo root as `{{CMD}}<command> [args]` (positional arguments, no shell quoting
+rules; `{{CMD}}help` lists everything). `<cmd>` below means `{{CMD}}`. Mutating commands take one lock and run
+the transition checks in `scripts/dispatch/validate_queue.py`. Do not bypass them with raw Python.
+Example: `{{CMD}}set MY_JOB owner agent-name`; `{{CMD}}doctor` checks the install.
 
 | When | Run |
 |---|---|
@@ -21,6 +22,11 @@ Replace `<cmd>` with your project's invocation. By default that's
 | **Change a job's state or labels** | `<cmd>set JOB_ID status done` — statuses: `ready` \| `active` \| `blocked` \| `done` \| `dead`. Also `set ID owner <name>` / `depends_on` / `results_ref` / `category` / `priority` / `cadence`. |
 | **See the honest board** | `<cmd>audit` — the queue + any gaps, across all date-buckets. |
 | **Pick what to work next** | `<cmd>next` — ranked ready/active non-recurring jobs, P0→P3 then category then staleness. Blocked/done/dead/recurring excluded. |
+| **Filter the pick list** | `<cmd>next --category fix --priority P1 --owner NAME --text WORD --limit 5` — any combination. |
+| **Find a job** | `<cmd>find WORD --status blocked --category ops --owner NAME` — matches job id or brief text. |
+| **Read a job** | `<cmd>read JOB_ID` (gate summary + brief) or `<cmd>read JOB_ID --section Verdict` (one `## ` section, prefix match). |
+| **Take a job** | `<cmd>claim JOB_ID OWNER` — sets owner, then status active, each through the transition checks. |
+| **Locate a brief** | `<cmd>where JOB_ID` — repo-relative path in whatever bucket it sits. |
 | **Tidy the folder** | `<cmd>organize` — move job files into the date-bucket their `created_at` implies (git-mv aware, idempotent). Run after a bulk import or occasionally. |
 
 **Three optional taxonomy fields** on every job (set via `set`, never hand-edited):
@@ -30,17 +36,19 @@ Replace `<cmd>` with your project's invocation. By default that's
 
 Empty/absent = valid (old jobs without these fields stay clean; `priority` defaults to P2 in `next`).
 
-## Date-organized layout (the improvement over a flat dump)
+## Date-organized layout
 Jobs are grouped into `<dispatch>/YYYY-MM/` folders by their canonical `created_at` — so a few
 hundred jobs stay navigable instead of one giant folder. Granularity is configurable with
-`DISPATCH_BUCKET=year|month|day` (default `month`). Discovery is recursive: every command works
+`DISPATCH_BUCKET=year|month|week|day` (default `month`). Discovery is recursive: every command works
 across buckets unchanged. `created_at` (which picks the bucket) is NEVER changed, so a job never
 hops buckets once filed; `organize` only relocates files that are in the wrong place.
+**Code must not build `DISPATCH_DIR / f"{id}.md"`** — use `dispatch_state.find_job(id)` / `job_path(id)` (Python)
+or `{{CMD}}where ID`. Old prose naming a flat `.ai/dispatch/<JOB>.md` is historical; resolve it with `where`.
 
-You do **not** run `render` by hand — the **git pre-commit hook** re-renders `_DISPATCH_STATE.md`
-+ `_dispatch.parquet` on every commit and warns (never blocks) if state is dirty, auto-staging the
-fresh views so they never drift. One-time setup per repo:
-`python scripts/dispatch/dispatch_state.py --install-git-hook`.
+The **git pre-commit hook** re-renders `_DISPATCH_STATE.md` + local `_dispatch.parquet`
+and warns (never blocks) if state has gaps. The hook stages nothing unless it was installed with `--stage-views`.
+One-time setup: `{{CMD}}install-git-hook`.
+Parquet is ignored and rebuilt locally. Use `{{CMD}}render` when a projection needs refreshing.
 
 ## Non-negotiables
 - **NEVER hand-edit the yaml block with a regex/sed** — it corrupts them. Use `set`. It round-trips
@@ -66,3 +74,14 @@ fresh views so they never drift. One-time setup per repo:
   `set` it to a valid one.
 - `STALE_<n>d J` → an `active` job untouched >14d. Finish it, block it, or mark it dead.
 - `VERDICT_NO_STATUS J` → a `## Verdict` is written but status is non-terminal. `set` it done/dead.
+
+## Policy knobs (environment, set before running)
+- `DISPATCH_DEAD_SATISFIES=1` — a `dead` prerequisite satisfies `depends_on` (default: only `done` does).
+- `DISPATCH_DIR` — relocate the dispatch folder. `DISPATCH_BUCKET` — `year|month|week|day`.
+- `DISPATCH_CMD` — how fix-hints spell the command (the launcher sets this itself).
+- `DISPATCH_PYTHON` — force a specific Python (needs pyyaml, pandas, pyarrow).
+
+## Project rules
+Add project-specific queue rules (required brief sections, owner gates, milestone burndowns) to
+`scripts/dispatch/validate_queue.py` and regression tests to `scripts/dispatch/test_*.py`; the launcher runs
+both automatically. Keep project prose out of this generic section.

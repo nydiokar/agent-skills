@@ -1,13 +1,17 @@
 name: dispatch-system
-summary: Portable, date-organized job-state tracker — folder-is-the-registry, yaml state blocks, generated views, gap detection, git-hook.
+version: 2.0.0
+summary: Portable job-state tracker — folder-is-the-registry, yaml state blocks, validated transitions, one command launcher (pnpm dispatch:*), filters/read/find/claim, generated views, gap detection, warn-only hooks. One-shot idempotent installer.
 kind: bundle
 status: stable
-install: Copy this dir to <target>/.claude/skills/dispatch-system, then invoke the skill to scaffold.
-tags: [dispatch, job-tracking, state-machine, registry, date-organized, scaffolder, hook]
-requires: python3 + pyyaml + pandas + pyarrow
+install: node <this-skill-dir>/install.mjs <target-project-dir>   # idempotent; re-run to upgrade
+tags: [dispatch, job-tracking, state-machine, registry, date-organized, scaffolder, hook, launcher]
+requires: node >=18, git (for hooks/bucketing), python3 + pyyaml + pandas + pyarrow (installer creates .venv via uv or venv/pip if missing)
 entrypoints:
-  - SKILL.md                     # installer skill (scaffold into a target project)
-  - usage-skill/SKILL.md         # the `dispatch` usage skill (create/set/audit/next/organize)
-  - tool/dispatch_state.py       # scanner + projection engine + date-organizer
-  - templates/CLAUDE.md          # per-job protocol doc dropped into the target
-  - templates/.dispatch_not_a_job  # sidecar example
+  - install.mjs                  # one-shot installer/upgrader (run this, do not hand-copy)
+  - SKILL.md                     # agent instructions for installing, verifying and reporting
+  - tests/e2e.mjs                # end-to-end regression: fresh + legacy projects, idempotency
+  - tool/dispatch_state.py       # scanner + projection engine + organizer (skill-owned)
+  - tool/dispatch.mjs            # command launcher: lock, validation, python discovery, doctor (skill-owned)
+  - tool/validate_queue.py       # transition + graph checks (project-owned after install; extend it)
+  - usage-skill/SKILL.md         # the `dispatch` usage skill installed to .claude/skills/dispatch
+  - templates/                   # protocol doc, sidecar, AGENTS pointer, pyproject, Stop-hook settings

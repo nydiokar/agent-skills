@@ -38,7 +38,7 @@ Both flags below are now computed in `audit()`/`--stop-hook`/`render` via the sa
 
 DATE-ORGANIZED LAYOUT (the 2026-10 improvement). Job files live in dated subfolders —
 `<dispatch>/<bucket>/<JOB>.md`, where the bucket is derived from the job's CANONICAL
-created_at (default granularity: `YYYY-MM`; override with DISPATCH_BUCKET=year|month|day).
+created_at (default granularity: `YYYY-MM`; override with DISPATCH_BUCKET=year|month|week|day).
 This replaces the old flat dump of every job into one folder (unnavigable once it passes a
 few hundred files). Discovery is RECURSIVE, so every command (audit/render/set/next) works
 across buckets with zero change in how you call it; a job is still addressed by its bare
@@ -61,6 +61,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import os
 import re
 import subprocess
 import sys
@@ -149,7 +150,7 @@ class JobState:
 # Bucket granularity for dated subfolders. `month` (YYYY-MM) is the default: coarse
 # enough that a busy repo makes ~dozens of folders a year, fine enough to navigate.
 _BUCKET = (__import__("os").environ.get("DISPATCH_BUCKET") or "month").strip().lower()
-if _BUCKET not in {"year", "month", "day"}:
+if _BUCKET not in {"year", "month", "week", "day"}:
     _BUCKET = "month"
 
 # How the fix-hints spell the command. Projects with a wrapper (pnpm/npm/make) set
@@ -174,6 +175,9 @@ def _bucket_for(iso: str) -> str:
         return y
     if _BUCKET == "day":
         return f"{y}-{mo}-{d}"
+    if _BUCKET == "week":
+        iso_y, iso_w, _ = dt.date(int(y), int(mo), int(d)).isocalendar()
+        return f"{iso_y}-W{iso_w:02d}"
     return f"{y}-{mo}"
 
 
@@ -182,18 +186,38 @@ def _bucket_for(iso: str) -> str:
 _SKIP_DIRS = {"_archive", "__pycache__", ".git"}
 
 
-def _job_files() -> list[Path]:
+def _job_files(dispatch_dir: Path | None = None) -> list[Path]:
     """All job files, RECURSIVELY (so dated subfolders are discovered), excluding the
     non-job docs and the skip dirs. Addressing a job by bare JOB_ID still works because
-    callers match on `.stem`."""
+    callers match on `.stem`. `dispatch_dir` defaults to the module global, read at CALL
+    time (callers and tests re-point `DISPATCH_DIR`)."""
+    root: Path = dispatch_dir if dispatch_dir is not None else DISPATCH_DIR
     out: list[Path] = []
-    for p in DISPATCH_DIR.rglob("*.md"):
+    for p in root.rglob("*.md"):
         if p.name in NOT_A_JOB:
             continue
-        if any(part in _SKIP_DIRS for part in p.relative_to(DISPATCH_DIR).parts[:-1]):
+        if any(part in _SKIP_DIRS for part in p.relative_to(root).parts[:-1]):
             continue
         out.append(p)
     return sorted(out)
+
+
+def find_job(job_id: str, dispatch_dir: Path | None = None) -> Path | None:
+    """The existing file for `job_id` in ANY bucket (or the flat root), else None.
+    Use this instead of `DISPATCH_DIR / f"{job_id}.md"` - jobs live in dated subfolders."""
+    jid: str = job_id.removesuffix(".md")
+    return next((p for p in _job_files(dispatch_dir) if p.stem == jid), None)
+
+
+def job_path(job_id: str, dispatch_dir: Path | None = None) -> Path:
+    """Where `job_id` lives: the existing file in any bucket, else the path `new_job`
+    WOULD create today. Safe for exists()-then-new_job guards."""
+    found: Path | None = find_job(job_id, dispatch_dir)
+    if found is not None:
+        return found
+    root: Path = dispatch_dir if dispatch_dir is not None else DISPATCH_DIR
+    now: str = dt.datetime.now(dt.timezone.utc).isoformat()
+    return root / _bucket_for(now) / f"{job_id.removesuffix('.md')}.md"
 
 
 def _as_list(v) -> list[str]:
@@ -422,8 +446,10 @@ def to_frame(jobs: list[JobState]) -> pd.DataFrame:
         "evidence": ",".join(j.evidence), "flags": ",".join(j.flags),
         "category": j.category, "priority": j.priority, "cadence": j.cadence,
     } for j in jobs]
-    df = pd.DataFrame(rows).sort_values(["status", "job_id"]).reset_index(drop=True)
-    return df
+    columns = ["job_id", "file", "status", "created_at", "updated_at", "owner", "depends_on",
+               "results_ref", "evidence", "flags", "category", "priority", "cadence"]
+    # Explicit columns: an EMPTY queue (fresh install) must still render, not KeyError on sort.
+    return pd.DataFrame(rows, columns=columns).sort_values(["status", "job_id"]).reset_index(drop=True)
 
 
 STATUS_ORDER = {"active": 0, "ready": 1, "blocked": 2, "unknown": 3, "done": 4, "dead": 5}
@@ -593,7 +619,10 @@ def _infer_status(path: Path, log_section: dict[str, str]) -> tuple[str, str]:
 
 
 def _log_sections() -> dict[str, str]:
-    t = (DISPATCH_DIR / "DISPATCH_LOG.md").read_text(encoding="utf-8")
+    legacy_log: Path = DISPATCH_DIR / "DISPATCH_LOG.md"
+    if not legacy_log.exists():
+        return {}
+    t = legacy_log.read_text(encoding="utf-8")
     def pos(name: str) -> int:
         m = re.search(r"## .*?" + re.escape(name), t)
         return m.start() if m else -1
@@ -616,6 +645,8 @@ def set_field(job_id: str, field_name: str, value: str) -> None:
     """Safely edit ONE field in a job's yaml block via string replace on the value
     line (preserves comments + formatting); auto-bumps updated_at. This is the ONLY
     sanctioned way to mutate state — never hand-regex the blocks (that corrupts them)."""
+    if field_name in {"created_at", "job_id"}:
+        raise SystemExit(f"{field_name} is immutable; create a separate job instead.")
     matches = [p for p in _job_files() if p.stem == job_id or p.name == job_id]
     if not matches:
         raise SystemExit(f"no dispatch file for job_id={job_id}")
@@ -739,91 +770,54 @@ def new_job(job_id: str) -> None:
     path.write_text(body, encoding="utf-8")
     rel = path.relative_to(DISPATCH_DIR).as_posix()
     print(f"created {rel} (status: ready, created_at stamped now).")
-    print(f"  → fill the brief, then work it. When done: --set {job_id} status done"
+    print(f"  → fill the brief, then work it. When done: {_CMD}set {job_id} status done"
           " (and add evidence: paths).")
 
 
 GIT_HOOK_MARKER = "# >>> dispatch-state pre-commit (managed, idempotent) >>>"
 GIT_HOOK_END = "# <<< dispatch-state pre-commit <<<"
 
-DOCTOR_HOOK_MARKER = "# >>> strategy:doctor pre-commit (managed, idempotent) >>>"
-DOCTOR_HOOK_END = "# <<< strategy:doctor pre-commit <<<"
-
-
-def install_git_hook() -> int:
-    """Idempotently append a WARN-ONLY dispatch check to .git/hooks/pre-commit.
-    Backend-agnostic (works in any git repo). Never blocks the commit; only
-    renders the views + prints gaps. Re-running replaces the managed block.
-
-    Also installs the strategy:doctor WARN block (non-blocking) in its own
-    idempotent marker region after the dispatch block."""
+def install_git_hook(stage_views: bool = False) -> int:
+    """Idempotently add a WARN-ONLY dispatch block to .git/hooks/pre-commit. Re-running
+    replaces only the managed block and preserves any other hook content. Prefers the Node
+    launcher (scripts/dispatch.mjs), falls back to the repo venv python. Stages nothing
+    unless `stage_views` (then only the markdown view; the parquet is never byte-stable)."""
     hooks_dir = REPO_ROOT / ".git" / "hooks"
     if not hooks_dir.exists():
-        raise SystemExit("no .git/hooks — is this a git repo?")
+        raise SystemExit("no .git/hooks - is this a git repo?")
     hook = hooks_dir / "pre-commit"
-    dispatch_block = (
+    stage_line: str = (
+        f'git add "$ROOT/{STATE_MD.relative_to(REPO_ROOT).as_posix()}" 2>/dev/null || true\n'
+        if stage_views else ""
+    )
+    block: str = (
         f"{GIT_HOOK_MARKER}\n"
         "# Renders the dispatch state views + warns on gaps. Warn-only: never blocks.\n"
-        "# Prefer the repo venv Python (has pandas); fall back to PATH python if the venv is absent.\n"
         'ROOT="$(git rev-parse --show-toplevel)"\n'
-        'if [ -x "$ROOT/.venv/Scripts/python.exe" ]; then\n'
-        '  DISPATCH_PY="$ROOT/.venv/Scripts/python.exe"\n'
-        'elif [ -x "$ROOT/.venv/bin/python" ]; then\n'
-        '  DISPATCH_PY="$ROOT/.venv/bin/python"\n'
+        'if [ -f "$ROOT/scripts/dispatch.mjs" ] && command -v node >/dev/null 2>&1; then\n'
+        '  node "$ROOT/scripts/dispatch.mjs" stop-hook || true\n'
         'else\n'
-        '  DISPATCH_PY="python"\n'
+        '  if [ -x "$ROOT/.venv/Scripts/python.exe" ]; then DISPATCH_PY="$ROOT/.venv/Scripts/python.exe"\n'
+        '  elif [ -x "$ROOT/.venv/bin/python" ]; then DISPATCH_PY="$ROOT/.venv/bin/python"\n'
+        '  else DISPATCH_PY="python"; fi\n'
+        '  "$DISPATCH_PY" "$ROOT/scripts/dispatch/dispatch_state.py" --stop-hook || true\n'
         'fi\n'
-        '"$DISPATCH_PY" "$ROOT/scripts/dispatch/dispatch_state.py" --stop-hook || true\n'
-        # _dispatch.parquet is NOT staged: it is gitignored (pyarrow bytes are
-        # non-deterministic, so it can never be byte-stable) and is rebuilt on
-        # every render. Staging it here is what kept the tree permanently dirty.
-        'git add "$ROOT/.ai/dispatch/_DISPATCH_STATE.md" 2>/dev/null || true\n'
+        f"{stage_line}"
         f"{GIT_HOOK_END}\n"
     )
-    doctor_block = (
-        f"\n{DOCTOR_HOOK_MARKER}\n"
-        "# Runs the strategy registry drift detector. Warn-only: never blocks.\n"
-        "# Prints output so any class-A/B/I drift is visible in the commit log.\n"
-        'DOCTOR_OUT=$(cd "$ROOT" && pnpm strategy:doctor 2>&1) || true\n'
-        "DOCTOR_EXIT=$?\n"
-        "if [ $DOCTOR_EXIT -ne 0 ]; then\n"
-        "  echo \"\"\n"
-        '  echo "[pre-commit] ⚠  strategy:doctor detected BLOCK-level drift (exit $DOCTOR_EXIT) — commit NOT blocked, but fix before deploy:"\n'
-        '  echo "$DOCTOR_OUT"\n'
-        "elif echo \"$DOCTOR_OUT\" | grep -q \"WARN\"; then\n"
-        "  echo \"\"\n"
-        '  echo "[pre-commit] ⚠  strategy:doctor WARN (visible gap, not blocking):"\n'
-        '  echo "$DOCTOR_OUT"\n'
-        "fi\n"
-        f"{DOCTOR_HOOK_END}\n"
-    )
-    if hook.exists():
-        text = hook.read_text(encoding="utf-8")
-        # Replace dispatch block (idempotent)
-        if GIT_HOOK_MARKER in text:
-            text = re.sub(re.escape(GIT_HOOK_MARKER) + r".*?" + re.escape(GIT_HOOK_END) + r"\n?",
-                          dispatch_block, text, flags=re.DOTALL)
-        else:
-            text = text.rstrip("\n") + "\n\n" + dispatch_block
-        # Replace or append strategy:doctor block (idempotent)
-        if DOCTOR_HOOK_MARKER in text:
-            text = re.sub(re.escape(DOCTOR_HOOK_MARKER) + r".*?" + re.escape(DOCTOR_HOOK_END) + r"\n?",
-                          doctor_block.lstrip("\n"), text, flags=re.DOTALL)
-        else:
-            text = text.rstrip("\n") + doctor_block
+    original: str = hook.read_text(encoding="utf-8") if hook.exists() else "#!/bin/sh\n"
+    if GIT_HOOK_MARKER in original:
+        text: str = re.sub(re.escape(GIT_HOOK_MARKER) + r".*?" + re.escape(GIT_HOOK_END) + r"\n?",
+                           lambda match: block, original, flags=re.DOTALL)
     else:
-        text = "#!/bin/sh\n" + dispatch_block + doctor_block
-    hook.write_text(text, encoding="utf-8")
+        text = original.rstrip("\n") + "\n\n" + block
+    hook.write_text(text, encoding="utf-8", newline="\n")
     hook.chmod(0o755)
-    print(f"installed dispatch+strategy:doctor pre-commit blocks into {hook} (warn-only, idempotent).")
+    print(f"installed dispatch pre-commit block into {hook} (warn-only"
+          f"{', stages the markdown view' if stage_views else ', stages nothing'}).")
     return 0
 
 
-# Categories where an objective is sourced from a research lane and re-derivation
-# actually happens. ops/build/fix jobs are concrete tickets — a manager does not
-# "invent" them from prose, so nudging on them would be noise. This is the smart
-# gate: the pick-from-dispatch:next reminder fires ONLY when the queue holds the
-# kind of work a manager tends to bypass in favour of a prose "sense".
 _PICK_NUDGE_CATEGORIES = {"research", "charter"}
 
 
@@ -858,69 +852,6 @@ def _pick_nudge(jobs: list[JobState]) -> str:
     )
 
 
-def _staged_dispatch_job_ids() -> set[str]:
-    """Job ids whose .ai/dispatch/<ID>.md is part of the commit about to happen
-    (staged, i.e. `git diff --cached --name-only`). This is the natural scope
-    boundary for the rescue below: a job only just got a NEW evidence: path
-    when its own file changed."""
-    try:
-        out = subprocess.run(
-            ["git", "diff", "--cached", "--name-only"],
-            cwd=REPO_ROOT, capture_output=True, text=True, timeout=10,
-        ).stdout
-    except (subprocess.SubprocessError, OSError):
-        return set()
-    ids: set[str] = set()
-    for line in out.splitlines():
-        p = Path(line)
-        if p.parent.as_posix() == ".ai/dispatch" and p.suffix == ".md":
-            ids.add(p.stem)
-    return ids
-
-
-def _rescue_ignored_evidence(jobs: list[JobState]) -> list[str]:
-    """A job's `evidence:` list is a declared commitment that those paths survive
-    a clean checkout. evidence/atlas/ is blanket-gitignored (8.7GB+ of scratch
-    research-run output with no filename rule separating it from a frozen
-    result) — the intended mechanism is `git add -f` per frozen artifact, not
-    widening the ignore. This closes that loop automatically instead of relying
-    on every agent to remember it.
-
-    Scope: only jobs whose dispatch .md is STAGED this commit (a job only
-    gains a NEW evidence: entry when its own file is edited). Checking all
-    ~600 jobs' ~1000 evidence paths on every commit was measured at ~14s/commit
-    of near-total re-verification of paths already resolved on a prior commit
-    — pure waste that grows unbounded with job count. Scoping to the commit's
-    own staged jobs makes cost track commit size, not repo history size.
-    One-time full-history backlog reconciliation already ran (2026-08-31,
-    154 files rescued) — this is the steady-state incremental path, not the
-    initial catch-up.
-
-    Batches both `git check-ignore` and `git add -f` into single calls (each
-    accepts many paths) instead of one subprocess pair per path. Warn-only,
-    never raises — a broken hook must not trap a handoff."""
-    staged_ids = _staged_dispatch_job_ids()
-    if not staged_ids:
-        return []
-    candidates = sorted({p for j in jobs if j.job_id in staged_ids for p in j.evidence if p})
-    existing = [rel for rel in candidates if (REPO_ROOT / rel).exists()]
-    if not existing:
-        return []
-    try:
-        check = subprocess.run(
-            ["git", "check-ignore", "-z", "--stdin"],
-            cwd=REPO_ROOT, input="\0".join(existing), capture_output=True, text=True, timeout=15,
-        )
-        ignored = [p for p in check.stdout.split("\0") if p]
-        if not ignored:
-            return []
-        subprocess.run(["git", "add", "-f", "--", *ignored],
-                        cwd=REPO_ROOT, timeout=15, check=False)
-        return ignored
-    except (subprocess.SubprocessError, OSError):
-        return []
-
-
 def stop_hook() -> int:
     """Session-end hook: keep the views fresh + surface gaps, but NEVER block the
     session. Fail-open on any error (a broken hook must not trap a handoff)."""
@@ -930,15 +861,6 @@ def stop_hook() -> int:
     except Exception as e:  # noqa: BLE001 — fail-open is the whole point
         print(f"[dispatch] render skipped ({type(e).__name__}) — state views may be stale.")
         return 0
-    try:
-        rescued = _rescue_ignored_evidence(jobs)
-        if rescued:
-            print(f"[dispatch] force-added {len(rescued)} gitignored evidence path(s) "
-                  f"declared by a job (evidence/atlas/... force-add pattern):")
-            for r in rescued:
-                print(f"    + {r}")
-    except Exception:  # noqa: BLE001 — fail-open, never trap a handoff
-        pass
     gaps = [(j, f) for j in jobs for f in j.flags if _is_problem_flag(f)]
     if gaps:
         print("⚠ [dispatch] state has gaps — resolve on the go (does NOT block this session):")
@@ -1050,7 +972,10 @@ def organize() -> int:
 # ─────────────────────────────── next (ranked pick) ─────────────────────────
 
 _PRIORITY_ORDER = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
-_SATISFIED_STATUSES = {"done", "dead"}
+# A cancelled (dead) prerequisite is NOT evidence that a required gate passed, so by default
+# only `done` satisfies depends_on. DISPATCH_DEAD_SATISFIES=1 restores "done or dead".
+_SATISFIED_STATUSES = ({"done", "dead"} if os.environ.get("DISPATCH_DEAD_SATISFIES") == "1"
+                       else {"done"})
 
 
 def _build_reverse_dep_index(jobs: list[JobState]) -> dict[str, list[str]]:
@@ -1064,9 +989,10 @@ def _build_reverse_dep_index(jobs: list[JobState]) -> dict[str, list[str]]:
 
 
 def _unsatisfied_blockers(j: JobState, status_map: dict[str, str]) -> list[str]:
-    """Return depends_on entries that are NOT yet done/dead.
+    """Return depends_on entries that are NOT yet done.
 
-    A dep is satisfied iff it resolves to a known job_id in {done, dead}.
+    A dep is satisfied iff it resolves to a known job_id with status done.
+    Cancelled work is not evidence of passing a required acceptance gate.
     Free-text gates (e.g. 'owner-go:...') never resolve → always unsatisfied,
     returned verbatim so the manager can see exactly what's blocking.
     """
@@ -1079,7 +1005,7 @@ def _unsatisfied_blockers(j: JobState, status_map: dict[str, str]) -> list[str]:
     return unsatisfied
 
 
-def next_pick(jobs: list[JobState]) -> int:
+def next_pick(jobs: list[JobState], where: "JobFilter | None" = None, limit: int = 0) -> int:
     """Print the ranked 'what should I pick up now' list, chain-aware.
 
     Inclusion: status in {ready, active} ONLY.
@@ -1102,6 +1028,8 @@ def next_pick(jobs: list[JobState]) -> int:
         if j.status in {"ready", "active"}
         and j.cadence != "recurring"
         and "MISSING_STATE" not in j.flags
+        and not _unsatisfied_blockers(j, status_map)
+        and (where is None or where.matches(j))
     ]
     if not pickable:
         print("  (no pickable jobs — all are blocked/done/dead/recurring)")
@@ -1114,6 +1042,8 @@ def next_pick(jobs: list[JobState]) -> int:
             return (pri, cat, stale)
 
         pickable.sort(key=_sort_key)
+        if limit > 0:
+            pickable = pickable[:limit]
 
         current_pri = None
         for j in pickable:
@@ -1144,6 +1074,7 @@ def next_pick(jobs: list[JobState]) -> int:
         if j.status == "blocked"
         and j.cadence != "recurring"
         and "MISSING_STATE" not in j.flags
+        and (where is None or where.matches(j))
     ]
     if parked:
         parked.sort(key=lambda j: (
@@ -1175,6 +1106,95 @@ def next_pick(jobs: list[JobState]) -> int:
                 gate = "(no depends_on listed)"
             print(f"  {pri:<3}  {cat:<10}  {j.job_id:<52}  gate: {gate}{ann2}")
 
+    return 0
+
+
+# ─────────────────────────────── read / find ─────────────────────────────────
+
+@dataclass
+class JobFilter:
+    """Case-insensitive AND filter over state fields plus an optional brief-body/ID text query."""
+    status: str = ""
+    category: str = ""
+    priority: str = ""
+    owner: str = ""
+    text: str = ""
+
+    def matches(self, j: JobState) -> bool:
+        if self.status and j.status != self.status.lower():
+            return False
+        if self.category and j.category.lower() != self.category.lower():
+            return False
+        if self.priority and (j.priority or "P2").upper() != self.priority.upper():
+            return False
+        if self.owner and j.owner.lower() != self.owner.lower():
+            return False
+        if self.text:
+            needle = self.text.lower()
+            if needle in j.job_id.lower():
+                return True
+            try:
+                return needle in (DISPATCH_DIR / j.file).read_text(encoding="utf-8").lower()
+            except OSError:
+                return False
+        return True
+
+
+def find_jobs(jobs: list[JobState], where: JobFilter) -> int:
+    """One line per matching job, ID-sorted: status priority category owner job_id."""
+    hits = sorted((j for j in jobs if where.matches(j)), key=lambda j: j.job_id)
+    for j in hits:
+        flags = f"  {' '.join(j.flags)}" if j.flags else ""
+        print(f"  {j.status:<8} {j.priority or 'P2':<3} {j.category or '-':<9} {j.owner or '-':<20} {j.job_id}{flags}")
+    print(f"\n  {len(hits)} of {len(jobs)} jobs")
+    return 0
+
+
+def _job_sections(body: str) -> dict[str, str]:
+    """Split a brief into {heading text: section text including heading} on `## ` headings."""
+    sections: dict[str, str] = {}
+    current: str | None = None
+    buffer: list[str] = []
+    in_fence = False
+    for line in body.splitlines():
+        if line.startswith(FENCE):
+            in_fence = not in_fence
+        if not in_fence and line.startswith("## "):
+            if current is not None:
+                sections[current] = "\n".join(buffer)
+            current, buffer = line[3:].strip(), [line]
+        elif current is not None:
+            buffer.append(line)
+    if current is not None:
+        sections[current] = "\n".join(buffer)
+    return sections
+
+
+def read_job(jobs: list[JobState], job_id: str, section: str = "") -> int:
+    """Print a job: evaluated gate summary, then the brief (or only the `## <section>` whose heading starts with `section`)."""
+    matches = [j for j in jobs if j.job_id == job_id]
+    if not matches:
+        close = sorted(j.job_id for j in jobs if job_id.lower() in j.job_id.lower())[:10]
+        print(f"no dispatch job '{job_id}'" + (f"; similar: {', '.join(close)}" if close else ""), file=sys.stderr)
+        return 1
+    j = matches[0]
+    status_map = {x.job_id: x.status for x in jobs}
+    unsat = _unsatisfied_blockers(j, status_map)
+    print(f"{j.job_id}  [{j.status}] {j.priority or 'P2'} {j.category or '-'} owner={j.owner or '-'}  file={j.file}")
+    print(f"  depends_on: {', '.join(j.depends_on) or '-'}")
+    print(f"  unmet gates: {', '.join(unsat) or 'none'}")
+    if j.flags:
+        print(f"  flags: {' '.join(j.flags)}")
+    print()
+    text = (DISPATCH_DIR / j.file).read_text(encoding="utf-8")
+    if not section:
+        print(text)
+        return 0
+    wanted = [body for name, body in _job_sections(text).items() if name.lower().startswith(section.lower())]
+    if not wanted:
+        print(f"no section starting '{section}'; available: {', '.join(_job_sections(text))}", file=sys.stderr)
+        return 1
+    print("\n\n".join(wanted))
     return 0
 
 
@@ -1516,6 +1536,7 @@ def selftest() -> int:
         if j.status in {"ready", "active"}
         and j.cadence != "recurring"
         and "MISSING_STATE" not in j.flags
+        and not _unsatisfied_blockers(j, status_map_c)
     ]
     chain_parked = [
         j for j in chain_jobs
@@ -1561,7 +1582,8 @@ def selftest() -> int:
         _mk("DEP_DEAD", "dead")
         _mk("DEP_OPEN", "ready")
         # (a) blocked, every dep satisfied (done AND dead both count) → STALE_BLOCKED
-        _mk("STALE_ONE", "blocked", "[DEP_DONE, DEP_DEAD]")
+        _mk("STALE_ONE", "blocked", "[DEP_DONE]")
+        _mk("CANCELLED_REQUIRED", "blocked", "[DEP_DEAD]")
         # (b) blocked with a genuinely open dep → must NOT flag
         _mk("REALLY_BLOCKED", "blocked", "[DEP_DONE, DEP_OPEN]")
         # (c) blocked behind a free-text owner gate → never resolves → must NOT flag
@@ -1582,6 +1604,7 @@ def selftest() -> int:
         st = {j.job_id: j for j in scan()}
 
         assert "STALE_BLOCKED" in st["STALE_ONE"].flags, st["STALE_ONE"].flags
+        assert "STALE_BLOCKED" not in st["CANCELLED_REQUIRED"].flags
         assert "STALE_BLOCKED" not in st["REALLY_BLOCKED"].flags, st["REALLY_BLOCKED"].flags
         assert "STALE_BLOCKED" not in st["OWNER_GATED"].flags, st["OWNER_GATED"].flags
         assert "BLOCKED_NO_GATE" in st["NO_GATE"].flags, st["NO_GATE"].flags
@@ -1672,23 +1695,39 @@ def main() -> int:
     ap.add_argument("--audit", action="store_true", help="scan + print the honest board (default)")
     ap.add_argument("--render", action="store_true", help="(re)write _DISPATCH_STATE.md + _dispatch.parquet")
     ap.add_argument("--migrate", action="store_true", help="one-time: inject yaml blocks + seed created_at, then render")
+    ap.add_argument("--where", metavar="JOB_ID", help="print the repo-relative path of a job (any bucket)")
     ap.add_argument("--organize", action="store_true", help="move job files into their created_at date-bucket (git-mv aware, idempotent)")
     ap.add_argument("--set", nargs=3, metavar=("JOB_ID", "FIELD", "VALUE"),
                     help="safely edit one field in a job's yaml block (e.g. --set AGENT_15 status done); bumps updated_at + re-renders")
     ap.add_argument("--new", metavar="JOB_ID", help="create a new dispatch stub with a canonical created_at, then render")
     ap.add_argument("--stop-hook", action="store_true", help="session-end: auto-render + warn on gaps (fail-open, never blocks)")
+    ap.add_argument("--stage-views", action="store_true", help="with --install-git-hook: let the hook `git add` the markdown view")
     ap.add_argument("--install-git-hook", action="store_true", help="idempotently add a warn-only dispatch check to .git/hooks/pre-commit (any backend)")
     ap.add_argument("--next", action="store_true",
                     help="print ranked pick-next list: ready/active, non-recurring, sorted P0→P3 then category then staleness")
+    ap.add_argument("--read", metavar="JOB_ID", help="print a job's gate summary and brief (see --section)")
+    ap.add_argument("--section", default="", help="with --read: only the '## <section>' whose heading starts with this")
+    ap.add_argument("--find", action="store_true", help="list jobs matching --status/--category/--priority/--owner/--text")
+    ap.add_argument("--status", default="", help="filter for --find / --next")
+    ap.add_argument("--category", default="", help="filter for --find / --next")
+    ap.add_argument("--priority", default="", help="filter for --find / --next")
+    ap.add_argument("--owner", default="", help="filter for --find / --next")
+    ap.add_argument("--text", default="", help="filter for --find / --next: substring of job id or brief body")
+    ap.add_argument("--limit", type=int, default=0, help="with --next: show only the first N pickable jobs")
     ap.add_argument("--selftest", action="store_true", help="teeth")
     args = ap.parse_args()
+    where = JobFilter(args.status, args.category, args.priority, args.owner, args.text)
 
     if args.selftest:
         return selftest()
     if args.next:
-        return next_pick(scan())
+        return next_pick(scan(), where, args.limit)
+    if args.read:
+        return read_job(scan(), args.read, args.section)
+    if args.find:
+        return find_jobs(scan(), where)
     if args.install_git_hook:
-        return install_git_hook()
+        return install_git_hook(args.stage_views)
     if args.stop_hook:
         return stop_hook()
     if args.new:
@@ -1704,6 +1743,13 @@ def main() -> int:
         return 0
     if args.organize:
         return organize()
+    if args.where:
+        found = find_job(args.where)
+        if found is None:
+            print(f"no dispatch file for job_id={args.where}", file=sys.stderr)
+            return 1
+        print(found.relative_to(REPO_ROOT).as_posix())
+        return 0
     if args.render:
         render(scan())
         print(f"wrote {STATE_MD.name} + {STATE_PARQUET.name}")
