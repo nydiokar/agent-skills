@@ -1,0 +1,11 @@
+name: spec-authoring
+summary: Write grounded, appropriately sized specifications and agent assignments with a readiness rubric.
+kind: skill
+status: experimental
+install: Copy this dir to <target>/.claude/skills/spec-authoring or your agent's skill directory.
+tags: [specifications, planning, agent-handoff, requirements]
+requires: none
+entrypoints:
+  - SKILL.md
+  - references/quality-rubric.md
+  - references/research-notes.md
