@@ -1,11 +1,6 @@
 ---
-name: skill-name-here
+name: skill-name-here_
 description: REPLACE ME. One or two sentences describing exactly WHEN to use this skill and the trigger phrases a user would say. Agents reads this to decide when to invoke the skill — write it for discovery, not as a summary. Example "Use when the user wants to X; triggers on: do X, set up X, fix the X." Third-person description of what this does and when to use it. Include key terms and triggers. Maximum 1024 characters.
-version: 1.0.0
-author: Nydiokar
-license: MIT
-tags: [Tag One, Tag Two, Tag Three]
-dependencies: [package1>=1.0.0, package2>=2.0.0]
 ---
 
 
